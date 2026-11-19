@@ -6,17 +6,24 @@
 
 Step 8でAWSに構築したアプリ(Next.jsのフロントエンド、GoのAPI、PostgreSQL)を3つのコンテナに分け、Docker Composeでローカルに起動できるようにした。`docker compose up -d`の1コマンドで、Web層・アプリ層・DB層の3層がそろって起動する。
 
-```
-Mac(ブラウザ / curl)
-  │ http://localhost:3000   ※Macに開けるのは、この3000番だけ
-  ▼
-frontend (Next.js :3000)
-  │ http://backend:8080     ※front-tier
-  ▼
-backend (Go :8080)
-  │ db:5432                 ※back-tier(internal)
-  ▼
-db (PostgreSQL :5432) ─ db-data(名前付きボリューム)
+```mermaid
+flowchart TB
+    mac["Mac(ブラウザ / curl)"]
+
+    subgraph compose["Docker Compose(personal-calendar)"]
+        frontend["frontend<br/>Next.js :3000"]
+        backend["backend<br/>Go :8080"]
+        db["db<br/>PostgreSQL :5432"]
+        vol[("db-data<br/>名前付きボリューム")]
+    end
+
+    mac -->|"localhost:3000<br/>Macに開けるのはここだけ"| frontend
+    frontend -->|"http://backend:8080<br/>front-tier"| backend
+    backend -->|"db:5432<br/>back-tier(internal)"| db
+    db ---|"データを保存"| vol
+    frontend -.-x|"直接は届かない<br/>back-tierに入っていない"| db
+
+    linkStyle 4 stroke:#d33
 ```
 
 | サービス | 層 | 役割 | イメージ | Macからの接続 |
