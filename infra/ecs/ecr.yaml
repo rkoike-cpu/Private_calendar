@@ -1,0 +1,68 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Personal Calendar (Step 10). ECR repositories for the backend and frontend images.
+  Create this stack first, push the images, then create personal-calendar-ecs.yaml.
+
+Resources:
+  # タグは上書きできないようにする(IMMUTABLE)。タグにはコミットのハッシュを使うため、
+  # 同じタグで中身の違うイメージをpushしてしまう事故を防げる
+  BackendRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: personal-calendar/backend
+      ImageTagMutability: IMMUTABLE
+      # pushしたイメージに、既知の脆弱性がないかを調べる(基本スキャン)
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      # 学習用のため、スタックを削除するときに中のイメージごと削除する
+      EmptyOnDelete: true
+      # 古いイメージを溜めない。新しいものから10個だけ残す
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep only the 10 most recent images",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 10
+                },
+                "action": { "type": "expire" }
+              }
+            ]
+          }
+
+  FrontendRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: personal-calendar/frontend
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EmptyOnDelete: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep only the 10 most recent images",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 10
+                },
+                "action": { "type": "expire" }
+              }
+            ]
+          }
+
+Outputs:
+  BackendRepositoryUri:
+    Description: backendのイメージのpush先
+    Value: !GetAtt BackendRepository.RepositoryUri
+  FrontendRepositoryUri:
+    Description: frontendのイメージのpush先
+    Value: !GetAtt FrontendRepository.RepositoryUri

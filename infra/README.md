@@ -2,6 +2,8 @@
 
 [`personal-calendar.yaml`](./personal-calendar.yaml) は、[インフラ構成設計書](../docs/infra-design.md)の構成をそのまま作るCloudFormationテンプレートである。すべて東京リージョン(ap-northeast-1)で操作する。
 
+Step 10(ECS)の構築手順は、[`ecs/README.md`](./ecs/README.md) にある。
+
 所要時間の目安は、準備に30分、スタック作成の待ち時間に40〜60分、確認に30分程度。
 
 > **費用に注意**: スタックを作った時点から課金が始まる(RDSマルチAZ・ALB・EC2 2台などで月$100前後)。提出とメンタリングが終わったら「8. 削除」を行う。

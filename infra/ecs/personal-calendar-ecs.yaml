@@ -1,0 +1,655 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Personal Calendar (Step 10). CloudFront(VPC origin) -> internal ALB -> ECS on Fargate
+  (frontend x2, backend x2-6 with CPU-based auto scaling) -> RDS PostgreSQL (Multi-AZ).
+  Before this stack, create ecr.yaml, push the images, and register the secrets in SSM Parameter Store.
+
+# ネットワーク・RDS・ALB・CloudFrontは、Step 8(infra/personal-calendar.yaml)と同じ定義である。
+# Step 8のEC2を、ECSのサービス2つ(frontend・backend)に置き換えた。
+# 論理ID(VpcやDatabaseなど)はStep 8とそろえてあるため、Step 8のスタックをこのテンプレートで
+# 更新すれば、RDSをデータごと引き継ぐこともできる。
+
+Parameters:
+  AvailabilityZone1:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Default: ap-northeast-1a
+    Description: 1つ目のAZ。AZ IDが apne1-az3 のAZはVPCオリジン非対応のため選ばない
+  AvailabilityZone2:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Default: ap-northeast-1c
+    Description: 2つ目のAZ。AZ IDが apne1-az3 のAZはVPCオリジン非対応のため選ばない
+  CloudFrontPrefixListId:
+    Type: String
+    AllowedPattern: "^pl-[0-9a-f]+$"
+    Description: >-
+      com.amazonaws.global.cloudfront.origin-facing のプレフィックスリストID
+      (VPCコンソール > マネージドプレフィックスリスト で確認)
+  ImageTag:
+    Type: String
+    AllowedPattern: "^[0-9a-f]{7,40}$"
+    ConstraintDescription: コミットのハッシュ(英小文字と数字)を指定する
+    Description: ECRにpushしたイメージのタグ(git rev-parse --short HEAD の値)。frontendとbackendで共通
+  ParameterPrefix:
+    Type: String
+    Default: /personal-calendar
+    Description: アプリの設定値を置いたParameter Storeのパス(末尾のスラッシュなし)
+  DBUsername:
+    Type: String
+    Default: calendar
+  DBName:
+    Type: String
+    Default: personal_calendar
+  DBInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+
+Resources:
+  # ---------------------------------------------------------------- ネットワーク
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: !Ref AWS::StackName }]
+
+  # タスクの外向き通信(ECRからのイメージの取得・天気API・プッシュ通知)に使う。
+  # VPCオリジンの前提条件としても必要
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: !Ref AWS::StackName }]
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  # パブリック: ECSのタスク。タスクにパブリックIPを付け、IGWから直接外へ出る(NAT Gatewayは置かない)
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AvailabilityZone1
+      CidrBlock: 10.0.0.0/24
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-public-1" }]
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AvailabilityZone2
+      CidrBlock: 10.0.1.0/24
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-public-2" }]
+
+  # プライベート(ALB): 内部向けALBとVPCオリジンのネットワークインターフェース
+  AlbSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AvailabilityZone1
+      CidrBlock: 10.0.10.0/24
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-alb-1" }]
+  AlbSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AvailabilityZone2
+      CidrBlock: 10.0.11.0/24
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-alb-2" }]
+
+  # プライベート(DB): RDS
+  DbSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AvailabilityZone1
+      CidrBlock: 10.0.20.0/24
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-db-1" }]
+  DbSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AvailabilityZone2
+      CidrBlock: 10.0.21.0/24
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-db-2" }]
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-public" }]
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  PublicSubnet1RouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+  PublicSubnet2RouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  # インターネットへの経路を持たないルートテーブル(VPC内の通信のみ)
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-private" }]
+  AlbSubnet1RouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref AlbSubnet1
+      RouteTableId: !Ref PrivateRouteTable
+  AlbSubnet2RouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref AlbSubnet2
+      RouteTableId: !Ref PrivateRouteTable
+  DbSubnet1RouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref DbSubnet1
+      RouteTableId: !Ref PrivateRouteTable
+  DbSubnet2RouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref DbSubnet2
+      RouteTableId: !Ref PrivateRouteTable
+
+  # ---------------------------------------------------------------- セキュリティグループ
+  # 各層は、直前の層からの通信だけを受け付ける。frontendはRDSにもbackendにも接続できない
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB - HTTP from CloudFront VPC origin only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourcePrefixListId: !Ref CloudFrontPrefixListId
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-alb" }]
+
+  FrontendSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: frontend tasks - Next.js 3000 from ALB only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3000
+          ToPort: 3000
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-frontend" }]
+
+  BackendSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: backend tasks - Go 8080 from ALB only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-backend" }]
+
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: RDS - PostgreSQL 5432 from backend tasks only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref BackendSecurityGroup
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-db" }]
+
+  # ---------------------------------------------------------------- データベース(Step 8と同じ)
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: personal-calendar private DB subnets
+      SubnetIds: [!Ref DbSubnet1, !Ref DbSubnet2]
+
+  # 学習用のため、スタック削除時にスナップショットを残さず削除する
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Engine: postgres
+      DBInstanceClass: !Ref DBInstanceClass
+      AllocatedStorage: "20"
+      StorageType: gp3
+      MultiAZ: true
+      PubliclyAccessible: false
+      DBName: !Ref DBName
+      MasterUsername: !Ref DBUsername
+      MasterUserPassword: !Sub "{{resolve:ssm-secure:${ParameterPrefix}/DB_PASSWORD}}"
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups: [!Ref DbSecurityGroup]
+      BackupRetentionPeriod: 1
+      DeletionProtection: false
+      Tags: [{ Key: Name, Value: !Ref AWS::StackName }]
+
+  # ---------------------------------------------------------------- ロードバランサ
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: application
+      Scheme: internal
+      Subnets: [!Ref AlbSubnet1, !Ref AlbSubnet2]
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      Tags: [{ Key: Name, Value: !Ref AWS::StackName }]
+
+  # 画面(Next.js)。/login はNext.jsだけで応答できるので、Next.jsが動いているかの確認に使う。
+  # 10秒ごとに確認し、2回続けて失敗したタスクには振り分けない
+  FrontendTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${AWS::StackName}-frontend"
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 3000
+      TargetType: ip
+      HealthCheckPath: /login
+      HealthCheckIntervalSeconds: 10
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Matcher: { HttpCode: "200" }
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+
+  # API(Go)。ALBがGoの /api/health を直接呼ぶ。確認の間隔と回数はfrontendと同じ
+  BackendTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${AWS::StackName}-backend"
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 8080
+      TargetType: ip
+      HealthCheckPath: /api/health
+      HealthCheckIntervalSeconds: 10
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Matcher: { HttpCode: "200" }
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+
+  # 下のルールに当てはまらないリクエスト(画面)は、frontendへ送る
+  AlbListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref FrontendTargetGroup
+
+  # Goが受け持つパスは、Next.jsを経由せずbackendへ直接送る。
+  # frontend/next.config.ts の rewrites(ローカルとCompose用)と同じパスにそろえておく
+  BackendListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref AlbListener
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: [/api/*, /auth/google/*]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref BackendTargetGroup
+
+  # ---------------------------------------------------------------- CloudFront(Step 8と同じ)
+  VpcOrigin:
+    Type: AWS::CloudFront::VpcOrigin
+    Properties:
+      VpcOriginEndpointConfig:
+        Name: !Sub "${AWS::StackName}-alb"
+        Arn: !Ref Alb
+        HTTPPort: 80
+        HTTPSPort: 443
+        OriginProtocolPolicy: http-only
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Ref AWS::StackName
+        HttpVersion: http2and3
+        PriceClass: PriceClass_200
+        Origins:
+          - Id: alb
+            DomainName: !GetAtt Alb.DNSName
+            VpcOriginConfig:
+              VpcOriginId: !GetAtt VpcOrigin.Id
+        DefaultCacheBehavior:
+          TargetOriginId: alb
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          # マネージドポリシー: CachingDisabled / AllViewer
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+
+  # ---------------------------------------------------------------- 権限・ログ
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: /personal-calendar/ecs
+      RetentionInDays: 14
+
+  # タスク実行ロール: ECSがタスクを起動するときに使う権限(イメージの取得・ログの送信・秘密情報の受け渡し)。
+  # コンテナの中のアプリには渡らない。アプリ自身はAWSのAPIを呼ばないため、
+  # アプリに渡す権限(タスクロール)は付けない
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy # ECRからの取得・CloudWatch Logsへの書き込み
+      Policies:
+        - PolicyName: read-app-parameters
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameters
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ParameterPrefix}/*"
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "ssm.${AWS::Region}.amazonaws.com"
+
+  # ---------------------------------------------------------------- コンテナ(ECS on Fargate)
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Ref AWS::StackName
+
+  # Goのタスク。MacはApple Silicon(arm64)のため、Macでビルドしたイメージがそのまま動くARM64で動かす
+  BackendTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${AWS::StackName}-backend"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: backend
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/personal-calendar/backend:${ImageTag}"
+          Essential: true
+          # Goは実行中にファイルを書かないため、ファイルシステムを読み取り専用にする(実行ファイルの書き換えを防ぐ)
+          ReadonlyRootFilesystem: true
+          PortMappings:
+            - ContainerPort: 8080
+              Protocol: tcp
+          Environment:
+            # パスワードはURLに含めない。GoのDBドライバ(pgx)は、URLにパスワードが無いとき、
+            # 環境変数 PGPASSWORD の値を使う。PGPASSWORD は下の Secrets で渡す
+            - Name: DATABASE_URL
+              Value: !Sub "postgres://${DBUsername}@${Database.Endpoint.Address}:5432/${DBName}?sslmode=require"
+            # Google連携は使わない(Step 9のdocker-compose.ymlと同じダミー)。Goは起動時にこの値を必ず読み込むため、
+            # 形だけ整えた値を渡す。接続先には存在しないドメイン(.invalid)を入れ、Googleには繋がらないようにする
+            - Name: GOOGLE_OAUTH_CREDENTIALS_JSON
+              Value: >-
+                {"web":{"client_id":"dummy","client_secret":"dummy",
+                "redirect_uris":["http://localhost:3000/auth/google/callback"],
+                "auth_uri":"https://google-disabled.invalid/auth",
+                "token_uri":"https://google-disabled.invalid/token"}}
+          # 秘密情報は、タスクの起動時にECSがParameter Storeから読み、環境変数として渡す。
+          # テンプレートとイメージには値を書かない
+          Secrets:
+            - Name: PGPASSWORD
+              ValueFrom: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ParameterPrefix}/DB_PASSWORD"
+            - Name: APP_PASSWORD
+              ValueFrom: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ParameterPrefix}/APP_PASSWORD"
+            - Name: WEATHER_API_KEY
+              ValueFrom: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ParameterPrefix}/WEATHER_API_KEY"
+            - Name: VAPID_PUBLIC_KEY
+              ValueFrom: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ParameterPrefix}/VAPID_PUBLIC_KEY"
+            - Name: VAPID_PRIVATE_KEY
+              ValueFrom: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ParameterPrefix}/VAPID_PRIVATE_KEY"
+          # Step 9のdocker-compose.ymlと同じ確認を、ECSもコンテナの中で行う
+          HealthCheck:
+            Command: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/health"]
+            Interval: 10
+            Timeout: 3
+            Retries: 3
+            StartPeriod: 10
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: backend
+
+  # Next.jsのタスク。/api/* はALBがbackendへ直接送るため、このコンテナはbackendに接続しない
+  FrontendTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${AWS::StackName}-frontend"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: frontend
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/personal-calendar/frontend:${ImageTag}"
+          Essential: true
+          PortMappings:
+            - ContainerPort: 3000
+              Protocol: tcp
+          Environment:
+            # Dockerfileと同じ値。実行環境がコンテナのホスト名で上書きしても、
+            # すべてのアドレス(0.0.0.0)で待ち受けるように明示する
+            - Name: HOSTNAME
+              Value: 0.0.0.0
+          HealthCheck:
+            Command: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/login"]
+            Interval: 10
+            Timeout: 3
+            Retries: 3
+            StartPeriod: 10
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: frontend
+
+  # 画面は負荷が小さいため、台数は2つで固定する(AZごとに1つ。1つだと、止まったときに画面が出なくなる)
+  FrontendService:
+    Type: AWS::ECS::Service
+    DependsOn: [AlbListener, PublicDefaultRoute, PublicSubnet1RouteTable, PublicSubnet2RouteTable]
+    Properties:
+      ServiceName: frontend
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref FrontendTaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: 2
+      # タスクがAZの間で偏ったら、ECSが入れ替えて均等に戻す
+      AvailabilityZoneRebalancing: ENABLED
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: [!Ref PublicSubnet1, !Ref PublicSubnet2]
+          SecurityGroups: [!Ref FrontendSecurityGroup]
+      LoadBalancers:
+        - ContainerName: frontend
+          ContainerPort: 3000
+          TargetGroupArn: !Ref FrontendTargetGroup
+      # 起動直後の60秒は、ヘルスチェックの失敗でタスクを入れ替えない
+      HealthCheckGracePeriodSeconds: 60
+      # 更新は、新しいタスクが正常になってから古いタスクを止める(台数を減らさない)。
+      # 新しいタスクが起動に失敗し続けたら、更新を中止して元の版に戻す
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+
+  # APIは負荷に合わせて2〜6個に増減する(下の「オートスケーリング」)。作成時は2つで起動する
+  BackendService:
+    Type: AWS::ECS::Service
+    DependsOn: [BackendListenerRule, PublicDefaultRoute, PublicSubnet1RouteTable, PublicSubnet2RouteTable]
+    Properties:
+      ServiceName: backend
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref BackendTaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: 2
+      AvailabilityZoneRebalancing: ENABLED
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: [!Ref PublicSubnet1, !Ref PublicSubnet2]
+          SecurityGroups: [!Ref BackendSecurityGroup]
+      LoadBalancers:
+        - ContainerName: backend
+          ContainerPort: 8080
+          TargetGroupArn: !Ref BackendTargetGroup
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+
+  # ---------------------------------------------------------------- オートスケーリング(backendのみ)
+  # 増やす基準(70%超)と減らす基準(30%未満)を別々に決めるため、ステップスケーリングを使う。
+  # ターゲット追跡では、減らす基準が目標値の少し下に自動で決まり、30%を指定できない
+  BackendScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub "service/${Cluster}/${BackendService.Name}"
+      MinCapacity: 2
+      MaxCapacity: 6
+
+  # 1つずつ増やす。増やした後60秒は、次の増加を待つ(新しいタスクが負荷を受け始めるまでの時間)
+  BackendScaleOutPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-backend-scale-out"
+      PolicyType: StepScaling
+      ScalingTargetId: !Ref BackendScalableTarget
+      StepScalingPolicyConfiguration:
+        AdjustmentType: ChangeInCapacity
+        MetricAggregationType: Average
+        Cooldown: 60
+        StepAdjustments:
+          - MetricIntervalLowerBound: 0
+            ScalingAdjustment: 1
+
+  # 1つずつ減らす。減らした後300秒は、次の削減を待つ(減らしすぎて、すぐ増やし直すのを避ける)
+  BackendScaleInPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-backend-scale-in"
+      PolicyType: StepScaling
+      ScalingTargetId: !Ref BackendScalableTarget
+      StepScalingPolicyConfiguration:
+        AdjustmentType: ChangeInCapacity
+        MetricAggregationType: Average
+        Cooldown: 300
+        StepAdjustments:
+          - MetricIntervalUpperBound: 0
+            ScalingAdjustment: -1
+
+  # backendのタスク全体の平均CPU使用率が、2分続けて70%を超えたら増やす。
+  # アラームの状態が続く間は、1分ごとに増やす処理が呼ばれる(上限6まで)
+  BackendCpuHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-backend-cpu-high"
+      AlarmDescription: backendのCPU使用率(平均)が70%を超えたら、タスクを1つ増やす
+      Namespace: AWS/ECS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: ClusterName
+          Value: !Ref Cluster
+        - Name: ServiceName
+          Value: !GetAtt BackendService.Name
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 70
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!Ref BackendScaleOutPolicy]
+
+  # 5分続けて30%を下回ったら減らす(下限2まで)。増やすときより慎重にする。
+  # 負荷が無いときはこのアラームが「アラーム状態」のままになるが、下限の2から減らないだけで異常ではない
+  BackendCpuLowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-backend-cpu-low"
+      AlarmDescription: backendのCPU使用率(平均)が30%を下回ったら、タスクを1つ減らす
+      Namespace: AWS/ECS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: ClusterName
+          Value: !Ref Cluster
+        - Name: ServiceName
+          Value: !GetAtt BackendService.Name
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 30
+      ComparisonOperator: LessThanThreshold
+      AlarmActions: [!Ref BackendScaleInPolicy]
+
+Outputs:
+  AppUrl:
+    Description: ブラウザで開くURL
+    Value: !Sub "https://${Distribution.DomainName}"
+  HealthCheckUrl:
+    Description: curlで疎通確認するURL(ALBからGoへ直接届く)
+    Value: !Sub "https://${Distribution.DomainName}/api/health"
+  ClusterName:
+    Description: ECSのクラスター
+    Value: !Ref Cluster
+  LogGroup:
+    Description: コンテナのログ
+    Value: !Ref LogGroup

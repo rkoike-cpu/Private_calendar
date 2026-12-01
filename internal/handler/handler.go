@@ -52,14 +52,18 @@ func writeCalendarError(w http.ResponseWriter, err error, fallback string) {
 func NewRouter(viewerSvc *auth.ViewerService, googleSvc *auth.GoogleService, weatherSvc *weather.Service, pushSvc *push.Service, appStore *store.Store) http.Handler {
 	mux := http.NewServeMux()
 
-	// 死活確認用。ALBのヘルスチェックはNext.js経由でここを呼ぶため、
-	// Next.jsとGoの両方が動いているときだけ200になる。
-	// DBは確認しない。RDSのフェイルオーバー中に全台が異常と判定され、
-	// 正常なインスタンスまでAuto Scalingに入れ替えられてしまうのを避けるため。
+	// 死活確認用。DBは確認しない。RDSのフェイルオーバー中に全台が異常と判定され、
+	// 正常なサーバーまで入れ替えられてしまうのを避けるため。
+	// Step 10(ECS)のALBはここを直接呼ぶ。Step 8のALBとComposeのfrontendは、Next.jsを経由して呼ぶ。
 	mux.HandleFunc("GET /api/health", healthHandler)
 
+	// 合言葉のログインとログアウト。ブラウザは /api/login と /api/logout を呼ぶ。
+	// ローカルとComposeでは、Next.jsが /login と /logout に読み替えて転送する。
+	// Step 10(ECS)では、ALBが /api/* を読み替えずにGoへ送るため、両方の形で受け付ける。
 	mux.HandleFunc("POST /login", viewerSvc.LoginHandler)
 	mux.HandleFunc("POST /logout", viewerSvc.LogoutHandler)
+	mux.HandleFunc("POST /api/login", viewerSvc.LoginHandler)
+	mux.HandleFunc("POST /api/logout", viewerSvc.LogoutHandler)
 
 	mux.Handle("GET /auth/google/login", viewerSvc.RequireAuth(http.HandlerFunc(googleSvc.LoginHandler)))
 	mux.Handle("GET /auth/google/callback", viewerSvc.RequireAuth(http.HandlerFunc(googleSvc.CallbackHandler)))

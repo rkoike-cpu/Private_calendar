@@ -3,6 +3,10 @@ import type { NextConfig } from "next";
 // ブラウザからは同一オリジン(Next.js)の /api/* を呼び、Next.jsがGoバックエンドへ転送する。
 // これにより viewer_session Cookie がファーストパーティのまま扱えるため、
 // CORS設定やSameSite=Noneへの変更がGo側に不要になる。
+//
+// この転送を使うのは、ローカルとComposeである。AWS(Step 10のECS)では、同じパスをALBがGoへ直接送るため、
+// Next.jsには届かない。転送するパスを変えるときは、infra/ecs/personal-calendar-ecs.yaml の
+// BackendListenerRule もそろえる。
 const backendOrigin = process.env.BACKEND_ORIGIN ?? "http://localhost:8080";
 
 const nextConfig: NextConfig = {
