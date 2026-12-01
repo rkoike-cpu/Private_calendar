@@ -496,7 +496,13 @@ Resources:
               awslogs-region: !Ref AWS::Region
               awslogs-stream-prefix: frontend
 
-  # 画面は負荷が小さいため、台数は2つで固定する(AZごとに1つ。1つだと、止まったときに画面が出なくなる)
+  # 画面(Next.js)は1つで動かす。
+  # 本来は可用性の観点から、AZごとに1つ(計2つ)置くのが望ましい。1つだと、タスクやそのAZに障害が
+  # 起きたとき、ECSが代わりのタスクを起動するまで(1分前後)画面が出ない。
+  # 今回は、サービスを分けたことで画面とAPIの数を別々に決められること、落ちたタスクをECSが自動で
+  # 入れ替えることを示すため、1つにした。APIの可用性は、backendの最低2つで確保する。
+  # なお、コードの更新では新しいタスクが正常になってから古いタスクを止める(下のDeploymentConfiguration)ため、
+  # 1つでも更新で画面が止まることはない
   FrontendService:
     Type: AWS::ECS::Service
     DependsOn: [AlbListener, PublicDefaultRoute, PublicSubnet1RouteTable, PublicSubnet2RouteTable]
@@ -505,8 +511,7 @@ Resources:
       Cluster: !Ref Cluster
       TaskDefinition: !Ref FrontendTaskDefinition
       LaunchType: FARGATE
-      DesiredCount: 2
-      # タスクがAZの間で偏ったら、ECSが入れ替えて均等に戻す
+      DesiredCount: 1
       AvailabilityZoneRebalancing: ENABLED
       NetworkConfiguration:
         AwsvpcConfiguration:
@@ -538,6 +543,7 @@ Resources:
       TaskDefinition: !Ref BackendTaskDefinition
       LaunchType: FARGATE
       DesiredCount: 2
+      # タスクがAZの間で偏ったら、ECSが入れ替えて均等に戻す
       AvailabilityZoneRebalancing: ENABLED
       NetworkConfiguration:
         AwsvpcConfiguration:

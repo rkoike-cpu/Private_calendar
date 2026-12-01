@@ -11,12 +11,12 @@ ECSはタスクの起動時にECRからイメージを取得するため、先�
 
 すべて東京リージョン(ap-northeast-1)で、AWS CLIで操作する。状態の確認にはコンソールを使う。所要時間の目安は、準備に30分、スタック作成の待ち時間に40〜60分、確認に30分程度。
 
-> **費用に注意**: 本体のスタックを作った時点から課金が始まる(RDSマルチAZ・ALB・Fargateのタスク4つなどで、Step 8と同じく月$100前後)。提出とメンタリングが終わったら「12. 削除」を行う。
+> **費用に注意**: 本体のスタックを作った時点から課金が始まる(RDSマルチAZ・ALB・Fargateのタスク3つなどで、月$100前後)。提出とメンタリングが終わったら「12. 削除」を行う。
 
 ## 0. 前提
 
 - Docker Desktopが動いていること
-- AWS CLIで自分のアカウントを操作できること(`aws sts get-caller-identity` でアカウントIDが表示される)
+- AWS CLIで自分のアカウントを操作できること(`aws sts get-caller-identity` でアカウントIDが表示される)。表示されない場合は `aws login` でログインする。初回はリージョンを聞かれるので `ap-northeast-1` と入力し、開いたブラウザでアカウントを選ぶ。アクセスキーは作らず、最長12時間有効な一時的な認証情報だけが手元に残る
 - MacがApple Siliconであること。イメージはMacと同じarm64でビルドされ、ECSもarm64(ARM64)で動かす。Intelの機械でビルドする場合は、`docker build` に `--platform linux/arm64` を付ける
 - イメージに入るファイル(Goのコードと `frontend/`)の変更が、すべてコミット済みであること。イメージのタグにコミットのハッシュを使うため
 
@@ -118,27 +118,40 @@ aws cloudformation describe-stacks --region $REGION --stack-name personal-calend
 
 ## 7. 起動を確認する
 
-- ECSコンソール > クラスター `personal-calendar-ecs` の「サービス」タブで、`frontend` と `backend` が、どちらもタスク2つで実行中になっている
-- EC2コンソール >「ターゲットグループ」で、`personal-calendar-ecs-frontend` と `personal-calendar-ecs-backend` の「ターゲット」タブを開き、それぞれ2つが `Healthy` になっている
+- ECSコンソール > クラスター `personal-calendar-ecs` の「サービス」タブで、`frontend` がタスク1つ、`backend` がタスク2つで実行中になっている
+- EC2コンソール >「ターゲットグループ」で、`personal-calendar-ecs-frontend` と `personal-calendar-ecs-backend` の「ターゲット」タブを開き、frontendは1つ、backendは2つが `Healthy` になっている
 
 ## 8. 動作確認(提出用)
 
-出力の `AppUrl` を使う。
+出力の `AppUrl` を、変数 `URL` に入れる。
 
 ```
-URL=https://xxxx.cloudfront.net
+URL=$(aws cloudformation describe-stacks --region $REGION --stack-name personal-calendar-ecs --query "Stacks[0].Outputs[?OutputKey=='AppUrl'].OutputValue" --output text)
+echo $URL
+```
 
-# 1. 疎通(ALBからGoへ直接届く)
+1. 疎通(ALBからGoへ直接届く)
+
+```
 curl -i $URL/api/health
+```
 
-# 準備: ログイン。合言葉は .env から読み、コマンドにも出力にも出さない
+準備: ログインする。合言葉は `.env` から読み、コマンドにも出力にも出さない。
+
+```
 APP_PASSWORD=$(grep '^APP_PASSWORD=' .env | cut -d= -f2- | tr -d '[:space:]')
 curl -i -c /tmp/cookie.txt -X POST $URL/api/login --data-urlencode "password=$APP_PASSWORD"
+```
 
-# 2. 書き込み(POST)
+2. 書き込み(POST)
+
+```
 curl -i -b /tmp/cookie.txt -X POST $URL/api/tasks -H "Content-Type: application/json" -d '{"title":"Step 10 の動作確認","dueDate":"2026-12-01"}'
+```
 
-# 3. 読み取り(GET)
+3. 読み取り(GET)
+
+```
 curl -i -b /tmp/cookie.txt $URL/api/tasks
 ```
 
@@ -160,6 +173,8 @@ while true; do echo "$(date +%T) $(curl -s -o /dev/null -w '%{http_code}' $URL/a
 ```
 
 `200` が続き、ECSが新しいタスクを起動して2つに戻ることを確認する。止めるときは Ctrl+C。
+
+frontendは1つで動かしているため、同じようにfrontendのタスクを止めると、代わりのタスクが正常になるまで画面が出なくなる。上のコマンドの `$URL/api/health` を `$URL/login` に変えて試すと、`503` などのエラーがしばらく続いたあと、ECSが代わりのタスクを起動して `200` に戻ることを確かめられる。1つにした影響と、ECSが落ちたタスクを自動で入れ替えることの両方を示せる。
 
 ### スケーリング
 
