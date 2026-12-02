@@ -1,11 +1,13 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  Personal Calendar (Step 10). CloudFront(VPC origin) -> internal ALB -> ECS on Fargate
-  (frontend x2, backend x2-6 with CPU-based auto scaling) -> RDS PostgreSQL (Multi-AZ).
+  Personal Calendar (Step 10). CloudFront(VPC origin) -> internal ALB -> ECS on Fargate in private subnets
+  (frontend x1, backend x2-6 with CPU-based auto scaling) -> RDS PostgreSQL (Multi-AZ).
+  Outbound traffic goes through a NAT Gateway in each AZ.
   Before this stack, create ecr.yaml, push the images, and register the secrets in SSM Parameter Store.
 
-# ネットワーク・RDS・ALB・CloudFrontは、Step 8(infra/personal-calendar.yaml)と同じ定義である。
+# RDS・ALB・CloudFrontは、Step 8(infra/personal-calendar.yaml)と同じ定義である。
 # Step 8のEC2を、ECSのサービス2つ(frontend・backend)に置き換えた。
+# ネットワークは、タスクを置くプライベートサブネットと、AZごとのNAT Gatewayを足した。
 # 論理ID(VpcやDatabaseなど)はStep 8とそろえてあるため、Step 8のスタックをこのテンプレートで
 # 更新すれば、RDSをデータごと引き継ぐこともできる。
 
@@ -53,8 +55,7 @@ Resources:
       EnableDnsHostnames: true
       Tags: [{ Key: Name, Value: !Ref AWS::StackName }]
 
-  # タスクの外向き通信(ECRからのイメージの取得・天気API・プッシュ通知)に使う。
-  # VPCオリジンの前提条件としても必要
+  # NAT Gatewayが、ここからインターネットへ出る。VPCオリジンの前提条件としても必要
   InternetGateway:
     Type: AWS::EC2::InternetGateway
     Properties:
@@ -65,7 +66,7 @@ Resources:
       VpcId: !Ref Vpc
       InternetGatewayId: !Ref InternetGateway
 
-  # パブリック: ECSのタスク。タスクにパブリックIPを付け、IGWから直接外へ出る(NAT Gatewayは置かない)
+  # パブリック: NAT Gatewayだけを置く。タスクは置かない
   PublicSubnet1:
     Type: AWS::EC2::Subnet
     Properties:
@@ -96,6 +97,23 @@ Resources:
       AvailabilityZone: !Ref AvailabilityZone2
       CidrBlock: 10.0.11.0/24
       Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-alb-2" }]
+
+  # プライベート(アプリ): ECSのタスク。タスクはパブリックIPを持たず、インターネットから直接は届かない。
+  # 外への通信(ECRからのイメージの取得・天気API・プッシュ通知など)は、同じAZのNAT Gatewayを通る
+  AppSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AvailabilityZone1
+      CidrBlock: 10.0.30.0/24
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-app-1" }]
+  AppSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AvailabilityZone2
+      CidrBlock: 10.0.31.0/24
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-app-2" }]
 
   # プライベート(DB): RDS
   DbSubnet1:
@@ -135,6 +153,67 @@ Resources:
     Properties:
       SubnetId: !Ref PublicSubnet2
       RouteTableId: !Ref PublicRouteTable
+
+  # NAT GatewayはAZごとに置く。1つだけだと、そのAZが止まったとき、もう一方のAZのタスクが
+  # 外と通信できず、新しいタスクも起動できない(ECRからイメージを取得できない)ため
+  NatGateway1Eip:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-nat-1" }]
+  NatGateway1:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatGateway1Eip.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-nat-1" }]
+  NatGateway2Eip:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-nat-2" }]
+  NatGateway2:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatGateway2Eip.AllocationId
+      SubnetId: !Ref PublicSubnet2
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-nat-2" }]
+
+  # アプリ用のルートテーブルはAZごとに分け、外への通信を同じAZのNAT Gatewayへ向ける
+  AppRouteTable1:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-app-1" }]
+  AppDefaultRoute1:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref AppRouteTable1
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway1
+  AppSubnet1RouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref AppSubnet1
+      RouteTableId: !Ref AppRouteTable1
+  AppRouteTable2:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-app-2" }]
+  AppDefaultRoute2:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref AppRouteTable2
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway2
+  AppSubnet2RouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref AppSubnet2
+      RouteTableId: !Ref AppRouteTable2
 
   # インターネットへの経路を持たないルートテーブル(VPC内の通信のみ)
   PrivateRouteTable:
@@ -505,7 +584,16 @@ Resources:
   # 1つでも更新で画面が止まることはない
   FrontendService:
     Type: AWS::ECS::Service
-    DependsOn: [AlbListener, PublicDefaultRoute, PublicSubnet1RouteTable, PublicSubnet2RouteTable]
+    # タスクは起動時にNAT Gateway経由でECRからイメージを取得するため、外への経路ができてから作る
+    DependsOn:
+      - AlbListener
+      - PublicDefaultRoute
+      - PublicSubnet1RouteTable
+      - PublicSubnet2RouteTable
+      - AppDefaultRoute1
+      - AppDefaultRoute2
+      - AppSubnet1RouteTable
+      - AppSubnet2RouteTable
     Properties:
       ServiceName: frontend
       Cluster: !Ref Cluster
@@ -513,10 +601,11 @@ Resources:
       LaunchType: FARGATE
       DesiredCount: 1
       AvailabilityZoneRebalancing: ENABLED
+      # タスクはプライベートサブネットに置き、パブリックIPを付けない
       NetworkConfiguration:
         AwsvpcConfiguration:
-          AssignPublicIp: ENABLED
-          Subnets: [!Ref PublicSubnet1, !Ref PublicSubnet2]
+          AssignPublicIp: DISABLED
+          Subnets: [!Ref AppSubnet1, !Ref AppSubnet2]
           SecurityGroups: [!Ref FrontendSecurityGroup]
       LoadBalancers:
         - ContainerName: frontend
@@ -536,7 +625,15 @@ Resources:
   # APIは負荷に合わせて2〜6個に増減する(下の「オートスケーリング」)。作成時は2つで起動する
   BackendService:
     Type: AWS::ECS::Service
-    DependsOn: [BackendListenerRule, PublicDefaultRoute, PublicSubnet1RouteTable, PublicSubnet2RouteTable]
+    DependsOn:
+      - BackendListenerRule
+      - PublicDefaultRoute
+      - PublicSubnet1RouteTable
+      - PublicSubnet2RouteTable
+      - AppDefaultRoute1
+      - AppDefaultRoute2
+      - AppSubnet1RouteTable
+      - AppSubnet2RouteTable
     Properties:
       ServiceName: backend
       Cluster: !Ref Cluster
@@ -547,8 +644,8 @@ Resources:
       AvailabilityZoneRebalancing: ENABLED
       NetworkConfiguration:
         AwsvpcConfiguration:
-          AssignPublicIp: ENABLED
-          Subnets: [!Ref PublicSubnet1, !Ref PublicSubnet2]
+          AssignPublicIp: DISABLED
+          Subnets: [!Ref AppSubnet1, !Ref AppSubnet2]
           SecurityGroups: [!Ref BackendSecurityGroup]
       LoadBalancers:
         - ContainerName: backend

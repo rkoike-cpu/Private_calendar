@@ -11,7 +11,7 @@ ECSはタスクの起動時にECRからイメージを取得するため、先�
 
 すべて東京リージョン(ap-northeast-1)で、AWS CLIで操作する。状態の確認にはコンソールを使う。所要時間の目安は、準備に30分、スタック作成の待ち時間に40〜60分、確認に30分程度。
 
-> **費用に注意**: 本体のスタックを作った時点から課金が始まる(RDSマルチAZ・ALB・Fargateのタスク3つなどで、月$100前後)。提出とメンタリングが終わったら「12. 削除」を行う。
+> **費用に注意**: 本体のスタックを作った時点から課金が始まる(RDSマルチAZ・NAT Gateway 2つ・ALB・Fargateのタスク3つなどで、1時間あたり約$0.25、月$180前後)。提出とメンタリングが終わったら「12. 削除」を行う。
 
 ## 0. 前提
 
@@ -183,6 +183,14 @@ frontendは1つで動かしているため、同じようにfrontendのタスク
 
 負荷がないときは、`cpu-low` のアラームが「アラーム状態」になっている。タスクを減らそうとしても、最小の2から減らないだけなので、異常ではない。
 
+### ネットワーク(任意)
+
+タスクをプライベートサブネットに置き、外への通信をNAT Gatewayに通していることを示す。
+
+- VPCコンソール >「NATゲートウェイ」。`personal-calendar-ecs-nat-1` と `personal-calendar-ecs-nat-2` が、別々のAZのパブリックサブネットにあり、状態が「Available」
+- VPCコンソール >「ルートテーブル」。`personal-calendar-ecs-app-1` と `personal-calendar-ecs-app-2` の「ルート」タブで、`0.0.0.0/0` の行がそれぞれ別のNAT Gateway(`nat-...`)を向いている
+- ECSコンソールで、タスクの詳細の「ネットワーク」。サブネットが `personal-calendar-ecs-app-...` で、パブリックIPが無い
+
 ## 10. コードを更新したとき
 
 1. 変更をコミットする
@@ -203,7 +211,7 @@ ECSは新しいタスクを起動し、それが正常になってから古い�
 
 - **ログを見る**: CloudWatchコンソール >「ロググループ」> `/personal-calendar/ecs`。ストリームは `backend/backend/<タスクID>` と `frontend/frontend/<タスクID>`
 - **タスクが起動しない**: ECSコンソールで、サービスのイベント(デプロイの経過)と、停止したタスクの「停止理由」を見る
-  - `CannotPullContainerError`: イメージのタグが違うか、pushする前にスタックを作った
+  - `CannotPullContainerError`: イメージのタグが違うか、pushする前にスタックを作った。タグが合っている場合は、タスクがNAT Gatewayを通って外に出られていない(タスク用のルートテーブルを確認する)
   - `ResourceInitializationError` で `secrets` を含む: Parameter Storeの値が無いか、名前が違う
   - ログに `exec format error`: イメージのCPUの種類が違う(arm64でビルドし直す)
 - **スタックの作成が `Unable to assume the service linked role` で失敗した**: そのアカウントで初めてECSを使うと起きることがある。次を実行してから、スタックを削除して作り直す
