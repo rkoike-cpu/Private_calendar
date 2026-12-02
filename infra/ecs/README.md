@@ -104,7 +104,21 @@ aws ssm get-parameters-by-path --region $REGION --path /personal-calendar --quer
 | `/personal-calendar/VAPID_PUBLIC_KEY` | プッシュ通知の公開鍵 |
 | `/personal-calendar/VAPID_PRIVATE_KEY` | プッシュ通知の秘密鍵 |
 
-足りないものは、Systems Managerコンソール >「パラメータストア」>「パラメータの作成」で作る。タイプは**安全な文字列(SecureString)**、KMSキーはデフォルトのまま。値がシェルの履歴に残らないよう、CLIではなくコンソールで入力する。
+足りないものは、次の方法で作る。タイプは**安全な文字列(SecureString)**、KMSキーはデフォルトのまま。値をコマンドに直接書くとシェルの履歴に残るため、書かない。
+
+**値の末尾に改行を入れない**。改行が入ると、本体のスタックを作るときにRDSが `Input can't contain control characters` で失敗する。コマンドの出力を `pbcopy` でそのままコピーすると、末尾の改行も一緒にコピーされるので注意する。
+
+- `DB_PASSWORD`: 誰も覚えておく必要がないので、CloudShellで作ってそのまま登録する。値は画面にもシェルの履歴にも出ず、改行も入らない
+
+  ```
+  aws ssm put-parameter --region $REGION --name /personal-calendar/DB_PASSWORD --type SecureString --overwrite --value "$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+  ```
+
+- そのほかの4つ: Macの `.env` にある値を使う。Systems Managerコンソール >「パラメータストア」>「パラメータの作成」で作る。値は、Macのリポジトリのフォルダで次を実行してクリップボードに入れ(画面には出ない)、「値」の欄に貼る。`APP_PASSWORD` の部分は、作る名前に変える。改行と空白は、このコマンドで取り除かれる
+
+  ```
+  grep '^APP_PASSWORD=' .env | cut -d= -f2- | tr -d '[:space:]' | pbcopy
+  ```
 
 Step 8で使った `GOOGLE_OAUTH_CREDENTIALS_JSON` は、今回は使わない(Google連携をしないため、テンプレートにダミーの値を書いてある)。
 
@@ -176,7 +190,18 @@ aws cloudformation deploy --region $REGION \
 作成には40〜60分かかる。時間がかかるのは主に、RDSのマルチAZ(20〜30分)とCloudFrontのVPCオリジン(最大15分)である。進み具合は、CloudFormationコンソールの「イベント」タブで見られる。
 
 - コマンドが途中で終わっても、作成は続いている。CloudShellのセッションが切れた場合や、60分で待つのをやめて `Max attempts exceeded` と表示された場合は、コンソールで状態が `CREATE_COMPLETE` になるのを待つ
-- `ROLLBACK_COMPLETE` になった場合は、「イベント」タブで最初に `CREATE_FAILED` になった行の「状況の理由」を確認する。スタックを削除してから作り直す
+- `ROLLBACK_COMPLETE` になった場合は、作成に失敗している。次のコマンドで、失敗した部品と理由を表示する。新しい順に並ぶので、一番下の行が最初に失敗した部品で、そこに原因がある(それより上の行は、巻き添えで中止された部品であることが多い)
+
+  ```
+  aws cloudformation describe-stack-events --region $REGION --stack-name personal-calendar-ecs --query "StackEvents[?ResourceStatus=='CREATE_FAILED'].[LogicalResourceId,ResourceStatusReason]" --output text
+  ```
+
+  原因を直したら、スタックを削除してから作り直す(`ROLLBACK_COMPLETE` のスタックは更新できない)。
+
+  ```
+  aws cloudformation delete-stack --region $REGION --stack-name personal-calendar-ecs
+  aws cloudformation wait stack-delete-complete --region $REGION --stack-name personal-calendar-ecs
+  ```
 
 完了したら、出力(URLなど)を表示する。
 
@@ -290,6 +315,7 @@ ECSは新しいタスクを起動し、それが正常になってから古い�
     - `i/o timeout`・`dial tcp`・`context deadline exceeded` などを含む: タスクから外へ出られていない。VPCコンソールの「ルートテーブル」で、`personal-calendar-ecs-app-1` と `personal-calendar-ecs-app-2` の `0.0.0.0/0` がNAT Gatewayを向いているかを確認する
     - それ以外で、Parameter Store(`ssm`)のことが書いてある: 値が無いか、名前が違う。「3.」で確認する
   - ログに `exec format error`: イメージのCPUの種類が違う(arm64でビルドし直す)
+- **スタックの作成で、`Database` が `Input can't contain control characters` で失敗した**: `DB_PASSWORD` の値に、改行などの制御文字が入っている。「3.」のコマンドで作り直してから、「6.」の手順でスタックを削除して作り直す
 - **スタックの作成が `Unable to assume the service linked role` で失敗した**: そのアカウントで初めてECSを使うと起きることがある。CloudShellで次を実行してから、スタックを削除して作り直す
 
   ```
