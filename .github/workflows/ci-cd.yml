@@ -149,6 +149,13 @@ jobs:
           echo "ref=$name" >> "$GITHUB_OUTPUT"
       - name: ビルド(mainではECRへのpushも)
         uses: docker/build-push-action@v7
+        env:
+          # ビルドの記録(.dockerbuild)を、Actionsの成果物(Artifacts)としてアップロードしない。
+          # 記録にはタグ(ECRの住所を含むので、アカウントIDも入る)が残るおそれがある。
+          # ログの *** による隠しはアップロードしたファイルの中までは効かず、
+          # 公開リポジトリの成果物はGitHubにログインした誰でもダウンロードできる。
+          # ジョブの要約(所要時間やキャッシュの使用率)は、表示のときに隠しが効くので残す
+          DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           context: ${{ matrix.context }}
           platforms: linux/arm64
