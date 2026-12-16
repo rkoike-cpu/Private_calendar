@@ -1,0 +1,92 @@
+# Personal Calendar の CI/CD(Step 11)
+#
+# 今の範囲: バックエンドとフロントエンドの静的解析と自動テスト(Step 3で組み込んだもの)
+# このあと足すもの: イメージのビルドとECRへのpush、ECS(Step 10の環境)へのデプロイ
+#
+# 順番: アプリごとに 静的解析 → 自動テスト の順に動かし、解析で落ちたらテストは動かさない。
+# バックエンドとフロントエンドは互いに関係しないので、並行して動かす。
+name: CI/CD
+
+on:
+  # mainへのpush(PRのマージを含む)と、mainに向けたPRで動かす。
+  # 作業ブランチへのpushでは動かさない。PRを作ると、pushとPRで同じ検査が2回動いてしまうため。
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# ワークフローに渡す権限は、リポジトリの読み取りだけにする(必要な権限だけを渡す)
+permissions:
+  contents: read
+
+# 同じPRに続けてpushしたら、古い実行を止めて新しい方だけを残す。
+# mainでは止めない。このあと足すデプロイを、途中で止めないため。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # ジョブの名前は英数字にする。ブランチ保護で「通過が必須の検査」として、この名前を指定するため。
+  backend-lint:
+    name: backend / lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          # go.mod の go の行と同じバージョンを使う(手元とDockerfileにそろえる)。
+          # ダウンロードしたモジュールとビルド結果は、go.sum をキーに自動でキャッシュされる
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          # バージョンを固定する。新しい版で検査が増え、コードを変えていないのに落ちることを防ぐ
+          version: v2.16.0
+          # calendar-test/ は動作確認用の別モジュールなので対象外にする(Step 3と同じ範囲)
+          args: ./cmd/... ./internal/...
+
+  backend-test:
+    name: backend / test
+    needs: backend-lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # テストはDBや外部APIを使わない(差し替え可能な部分と純粋なロジックだけを対象にしている)ため、
+      # 準備なしでそのまま動く
+      - name: go test
+        run: go test ./cmd/... ./internal/...
+
+  frontend-lint:
+    name: frontend / lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      # CIからNext.jsの利用状況の送信をしない
+      NEXT_TELEMETRY_DISABLED: 1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          # frontend/Dockerfile(node:22-alpine)にそろえる
+          node-version: 22
+          # npmがダウンロードしたパッケージを、package-lock.json をキーにキャッシュする
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: 依存パッケージのインストール
+        # package-lock.json のとおりに入れる(npm install と違って、lockを書き換えない)
+        run: npm ci
+      - name: Next.jsの型の生成
+        # LayoutProps と PageProps はNext.jsが生成する型で、gitには入っていない。
+        # tsc の前に生成しておく(Next.jsの公式ドキュメントにあるCI向けの手順)
+        run: npx next typegen
+      - name: 型チェック
+        run: npx tsc --noEmit
+      - name: ESLint
+        run: npm run lint
