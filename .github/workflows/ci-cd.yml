@@ -1,12 +1,13 @@
 # Personal Calendar の CI/CD(Step 11)
 #
-# 今の範囲: バックエンドとフロントエンドの静的解析と自動テスト(Step 3で組み込んだもの)、
-#          イメージのビルドとECRへのpush(pushはmainのときだけ)
-# このあと足すもの: ECS(Step 10の環境)へのデプロイ
+# 範囲: バックエンドとフロントエンドの静的解析と自動テスト(Step 3で組み込んだもの)、
+#       イメージのビルドとECRへのpush、ECS(Step 10の環境)へのデプロイと、公開URLでの確認
 #
-# 順番: アプリごとに 静的解析 → 自動テスト の順に動かし、解析で落ちたらテストは動かさない。
-# バックエンドとフロントエンドは互いに関係しないので、並行して動かす。
-# 静的解析とテストがすべて通ってから、イメージをビルドする。
+# 順番: 静的解析 → 自動テスト → ビルド → デプロイ → 公開URLでの確認
+# - アプリごとに 静的解析 → 自動テスト の順に動かし、解析で落ちたらテストは動かさない。
+#   バックエンドとフロントエンドは互いに関係しないので、並行して動かす
+# - 静的解析とテストがすべて通ってから、イメージをビルドする
+# - ECRへのpush、デプロイ、公開URLでの確認は、mainへのpush(PRのマージを含む)のときだけ。PRではビルドまで
 name: CI/CD
 
 on:
@@ -22,7 +23,8 @@ permissions:
   contents: read
 
 # 同じPRに続けてpushしたら、古い実行を止めて新しい方だけを残す。
-# mainでは止めない。このあと足すデプロイを、途中で止めないため。
+# mainでは止めない。デプロイを途中で止めないため。
+# mainでは、前の実行が終わるまで次の実行は待つので、2つのデプロイが同時に動くこともない
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -169,3 +171,106 @@ jobs:
           # mode=max で、ビルド用のステージの層も保存する。backendとfrontendで混ざらないよう、保存先(scope)を分ける
           cache-from: type=gha,scope=${{ matrix.app }}
           cache-to: type=gha,mode=max,scope=${{ matrix.app }}
+
+  # ECS(Step 10の環境)へのデプロイ。mainへのpush(PRのマージを含む)のときだけ動かす。
+  # 今のタスク定義を取得し、イメージだけを今回のタグに差し替えた新しい版を登録して、サービスを切り替える。
+  # CloudFormationのスタックは更新しない。スタックを更新できる権限はVPCやDBまで変えられるため、
+  # GitHub Actionsのロールには、タスク定義の登録とサービスの切り替えだけを許している。
+  # その代わり、スタックの ImageTag は作成時の値のまま残る(スタックを更新し直すときは、今のタグを渡す)
+  deploy:
+    name: deploy / ${{ matrix.app }}
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    # ソースコードは使わないので、リポジトリの読み取りも渡さない。OIDCの証明書の受け取りだけを許す。
+    # 「環境(environment)」は使わない。使うとOIDCの証明書の中身(sub)が変わり、
+    # 「mainへのpush」だけを受け付けるAWSのロールを引き受けられなくなるため
+    permissions:
+      id-token: write
+    strategy:
+      # 片方が失敗しても、もう片方のデプロイは最後まで進める(2つのサービスは別々に動いている)
+      fail-fast: false
+      matrix:
+        app: [backend, frontend]
+    env:
+      APP: ${{ matrix.app }}
+      # Step 10のスタック名。クラスターの名前と、タスク定義の名前の先頭に使われている
+      CLUSTER: personal-calendar-ecs
+    steps:
+      - name: AWSの認証(OIDC)
+        id: aws
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ap-northeast-1
+          mask-aws-account-id: true
+      - name: イメージの名前を決める
+        id: image
+        env:
+          ACCOUNT_ID: ${{ steps.aws.outputs.aws-account-id }}
+        # buildジョブがpushしたイメージ(タグはコミットのハッシュの先頭7文字)を指す
+        run: |
+          echo "ref=$ACCOUNT_ID.dkr.ecr.ap-northeast-1.amazonaws.com/personal-calendar/$APP:${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - name: 今のタスク定義のイメージを差し替える
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          # 今動いているタスク定義(最新の版)をAWSから取得する。
+          # CPUやメモリ、秘密情報の渡し方などはStep 10のテンプレートで決めたものをそのまま使い、イメージだけを変える
+          task-definition-family: ${{ env.CLUSTER }}-${{ matrix.app }}
+          container-name: ${{ matrix.app }}
+          image: ${{ steps.image.outputs.ref }}
+      - name: 新しい版を登録してサービスを切り替える
+        id: deploy
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          cluster: ${{ env.CLUSTER }}
+          service: ${{ matrix.app }}
+          # 新しいタスクが正常になり、古いタスクが止まるまで待つ(Step 10で設定した、台数を減らさない入れ替え)
+          wait-for-service-stability: true
+          wait-for-minutes: 15
+      - name: 新しい版に入れ替わったか確かめる
+        env:
+          NEW_TASK_DEFINITION: ${{ steps.deploy.outputs.task-definition-arn }}
+        # Step 10のサービスは、新しいタスクが起動に失敗し続けると、自動で元の版に戻す(サーキットブレーカー)。
+        # 元の版に戻った場合も、サービスは「安定した」状態になるため、上のステップは成功してしまう。
+        # そこで、今の版が登録した版と同じかを確かめ、違えば失敗にする
+        run: |
+          read -r current state < <(aws ecs describe-services --cluster "$CLUSTER" --services "$APP" \
+            --query 'services[0].deployments[?status==`PRIMARY`] | [0].[taskDefinition, rolloutState]' --output text)
+          echo "登録した版: ${NEW_TASK_DEFINITION##*/}"
+          echo "動いている版: ${current##*/} (状態: $state)"
+          if [ "$current" != "$NEW_TASK_DEFINITION" ] || [ "$state" = "FAILED" ]; then
+            echo "::error::新しい版に入れ替わっていません。新しいタスクが起動できず、元の版に戻った可能性があります。ECSのサービスのイベントとログを確認してください"
+            exit 1
+          fi
+
+  # 公開URLでの確認。デプロイが2つとも終わってから、利用者と同じ入口(CloudFront)から接続する
+  smoke-test:
+    name: smoke test
+    needs: deploy
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # AWSにもソースコードにも触らないので、権限は何も渡さない
+    permissions: {}
+    env:
+      # 公開URL(https://〜.cloudfront.net)。スタックを作り直すと変わるため、リポジトリの変数に入れる。
+      # もともと誰でも開けるURLなので、隠さない(シークレットにはしない)
+      APP_URL: ${{ vars.APP_URL }}
+    steps:
+      - name: APIの確認(/api/health)
+        # CloudFront → ALB → GoのAPI の経路で届くことを確かめる(このAPIはDBに触らない。DBを使う操作の確認は手動で行う)
+        run: |
+          if [ -z "$APP_URL" ]; then
+            echo "::error::リポジトリの変数 APP_URL が設定されていません"
+            exit 1
+          fi
+          curl -fsS --retry 3 --retry-delay 5 --retry-all-errors "${APP_URL%/}/api/health"
+          echo
+      - name: 画面の確認(/login)
+        # Next.jsの画面が返ることを確かめる(200以外ならcurlが失敗する)
+        run: |
+          curl -fsS --retry 3 --retry-delay 5 --retry-all-errors -o /dev/null -w "HTTP %{http_code}\n" "${APP_URL%/}/login"
