@@ -1,0 +1,143 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Personal Calendar (Step 11). Lets GitHub Actions in this repository push images to ECR and
+  deploy them to the ECS services, with OIDC instead of access keys.
+  Create it in ap-northeast-1, the same region as the ECR and ECS stacks.
+
+# GitHub Actionsは実行のたびに、GitHubが署名した証明書(OIDCトークン)を受け取る。
+# AWSはその証明書を確かめ、条件に合えば1時間だけ使える鍵を渡す。GitHubには鍵を保存しない。
+#
+# 作るものは2つある。
+# - OIDCプロバイダ: 「GitHubが発行した証明書を本物と認める」という登録。アカウントに1つだけ作れる。
+#   これだけでは、何の権限も渡さない
+# - IAMロール: 証明書が「このリポジトリのmainブランチへのpush」のものなら引き受けられる。
+#   権限は、ECRの2つのリポジトリへのpushと、ECSの2つのサービスの更新だけにする
+#
+# ほかのスタック(ECR・ECS)は名前で参照するだけなので、このスタックはそれらより先に作っても、
+# それらを削除したあとに残っていても動く。
+
+Parameters:
+  GitHubSubjectPrefix:
+    Type: String
+    Default: repo:rkoike-cpu@290273282/Private_calendar@1353457751
+    Description: >-
+      OIDCトークンのsub(誰の証明書か)のうち、リポジトリを表す部分。
+      2026年7月15日以降に作ったリポジトリは、名前のあとに@と数字のIDが付く。
+      gh api repos/<owner>/<repo>/actions/oidc/customization/sub の sub_claim_prefix で確認する
+  Branch:
+    Type: String
+    Default: main
+    Description: デプロイしてよいブランチ。このブランチへのpushで動いたワークフローだけが、ロールを引き受けられる
+  EcsStackName:
+    Type: String
+    Default: personal-calendar-ecs
+    Description: Step 10の本体のスタック名。ECSのクラスター名と、タスク実行ロールの名前の先頭になる
+  ExistingOidcProviderArn:
+    Type: String
+    Default: ""
+    Description: >-
+      GitHubのOIDCプロバイダがアカウントにすでにある場合は、そのARN。空のときは新しく作る
+
+Conditions:
+  CreateOidcProvider: !Equals [!Ref ExistingOidcProviderArn, ""]
+
+Resources:
+  # スタックを削除しても残す。アカウントに1つだけの共有の設定で、その間にほかの人が使い始めているかもしれないため。
+  # 不要になったら、使っている人がいないことを確かめてから、IAMコンソールで削除する
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateOidcProvider
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      # 証明書の宛先(aud)。configure-aws-credentials は、何も指定しなければこの値を使う。
+      # 以前は証明書のサムプリント(ThumbprintList)も必要だったが、今は不要(指定しても使われない)
+      ClientIdList:
+        - sts.amazonaws.com
+      Tags:
+        - { Key: Project, Value: personal-calendar }
+
+  GitHubActionsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      # 共有のアカウントで、何のためのロールかがわかる名前にする
+      RoleName: personal-calendar-github-actions
+      Description: Used by GitHub Actions in rkoike-cpu/Private_calendar to push images to ECR and deploy to ECS
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If [CreateOidcProvider, !Ref GitHubOidcProvider, !Ref ExistingOidcProviderArn]
+            Action: sts:AssumeRoleWithWebIdentity
+            # 条件が無いと、GitHub上のどのリポジトリからでも引き受けられてしまう。
+            # StringEquals で完全一致にする(ワイルドカードは使わない)
+            Condition:
+              StringEquals:
+                # 証明書の宛先がAWS(STS)であること
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                # このリポジトリの、指定したブランチへのpushで動いたワークフローであること。
+                # PRで動いたワークフロー(subの末尾が :pull_request になる)や、ほかのブランチからは引き受けられない
+                token.actions.githubusercontent.com:sub: !Sub "${GitHubSubjectPrefix}:ref:refs/heads/${Branch}"
+      Policies:
+        - PolicyName: push-images
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # ECRにログインするためのパスワードの取得。この操作は、特定のリポジトリに絞れない
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              # イメージのpush(とpushの途中で行う、既にある層の確認)。Step 10の2つのリポジトリだけに絞る
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource:
+                  - !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/personal-calendar/backend"
+                  - !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/personal-calendar/frontend"
+        - PolicyName: deploy-services
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # 今のタスク定義の取得と、イメージだけを差し替えた新しい版の登録。
+              # どちらの操作も、特定のタスク定義に絞れない
+              - Effect: Allow
+                Action:
+                  - ecs:DescribeTaskDefinition
+                  - ecs:RegisterTaskDefinition
+                Resource: "*"
+              # サービスを新しいタスク定義に切り替え、入れ替わりが終わるのを待つ。Step 10の2つのサービスだけに絞る
+              - Effect: Allow
+                Action:
+                  - ecs:UpdateService
+                  - ecs:DescribeServices
+                Resource:
+                  - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/${EcsStackName}/frontend"
+                  - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/${EcsStackName}/backend"
+              # 新しいタスク定義に、Step 10のタスク実行ロールを書くために必要。
+              # そのロール(名前はCloudFormationが付ける)だけを、ECSのタスクに渡す場合だけに限る
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/${EcsStackName}-TaskExecutionRole-*"
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+      Tags:
+        - { Key: Project, Value: personal-calendar }
+
+Outputs:
+  RoleArn:
+    Description: >-
+      GitHubのリポジトリのシークレット AWS_ROLE_ARN に登録する値。アカウントIDを含むため、
+      公開リポジトリのActionsのログで隠されるシークレットにする(変数はログにそのまま出る)
+    Value: !GetAtt GitHubActionsRole.Arn
+  OidcProviderArn:
+    Description: GitHubのOIDCプロバイダ。このスタックを削除して作り直すときは、ExistingOidcProviderArn にこの値を指定する
+    Value: !If [CreateOidcProvider, !Ref GitHubOidcProvider, !Ref ExistingOidcProviderArn]
