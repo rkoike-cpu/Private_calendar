@@ -1,10 +1,12 @@
 # Personal Calendar の CI/CD(Step 11)
 #
-# 今の範囲: バックエンドとフロントエンドの静的解析と自動テスト(Step 3で組み込んだもの)
-# このあと足すもの: イメージのビルドとECRへのpush、ECS(Step 10の環境)へのデプロイ
+# 今の範囲: バックエンドとフロントエンドの静的解析と自動テスト(Step 3で組み込んだもの)、
+#          イメージのビルドとECRへのpush(pushはmainのときだけ)
+# このあと足すもの: ECS(Step 10の環境)へのデプロイ
 #
 # 順番: アプリごとに 静的解析 → 自動テスト の順に動かし、解析で落ちたらテストは動かさない。
 # バックエンドとフロントエンドは互いに関係しないので、並行して動かす。
+# 静的解析とテストがすべて通ってから、イメージをビルドする。
 name: CI/CD
 
 on:
@@ -90,3 +92,73 @@ jobs:
         run: npx tsc --noEmit
       - name: ESLint
         run: npm run lint
+
+  # イメージのビルド。mainへのpush(PRのマージを含む)のときは、ECRにpushもする。
+  # PRでは、ビルドが通るかだけを確かめる(Dockerfileの誤りを、マージする前に見つけるため)
+  build:
+    name: build / ${{ matrix.app }}
+    needs: [backend-test, frontend-lint]
+    # ECSのタスクはARM64で動くため、ARMのランナーでそのままビルドする。
+    # x64のランナーでARM64のイメージを作ると、CPUの命令を変換しながら動かす(QEMU)ため、何倍も遅くなる
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    # ジョブで権限を指定すると、ワークフロー全体の指定は使われないため、読み取りもここに書く。
+    # id-token: write は、GitHubからOIDCの証明書を受け取るために必要。
+    # PRでも証明書は受け取れるが、AWSのロールは「mainへのpush」の証明書しか受け付けないため、PRからはpushできない
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      # 片方が失敗しても、もう片方は最後まで動かし、両方の結果を見られるようにする
+      fail-fast: false
+      # 手順はほぼ同じで、違うのはフォルダとECRのリポジトリ名だけなので、マトリクスで1つにまとめる
+      matrix:
+        include:
+          - app: backend
+            context: .
+          - app: frontend
+            context: frontend
+    env:
+      PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: AWSの認証(OIDC)
+        if: env.PUSH == 'true'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ap-northeast-1
+          # 公開リポジトリのActionsのログは誰でも見られるため、アカウントIDを *** で隠す
+          mask-aws-account-id: true
+      - name: ECRにログイン
+        id: ecr
+        if: env.PUSH == 'true'
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: イメージの名前を決める
+        id: image
+        env:
+          APP: ${{ matrix.app }}
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        # タグはコミットのハッシュの先頭7文字にする(Step 10の git rev-parse --short HEAD と同じ形)。
+        # ECRはタグの上書きを禁止しているため、コミットごとに別のイメージとして残る。
+        # PRではECRにログインしていないので、ECRの住所を付けない名前にする
+        run: |
+          name="personal-calendar/$APP:${GITHUB_SHA::7}"
+          if [ -n "$REGISTRY" ]; then name="$REGISTRY/$name"; fi
+          echo "ref=$name" >> "$GITHUB_OUTPUT"
+      - name: ビルド(mainではECRへのpushも)
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          platforms: linux/arm64
+          tags: ${{ steps.image.outputs.ref }}
+          push: ${{ env.PUSH == 'true' }}
+          # pushするのはイメージ本体だけにする。来歴(provenance)と部品表(SBOM)を付けると、
+          # 複数のデータをまとめた形(イメージインデックス)でpushされ、ECRの一覧が「タグ1つにイメージ1つ」でなくなるため
+          provenance: false
+          sbom: false
+          # 層のキャッシュをGitHubに保存し、次回は変わっていない層(依存パッケージの取得など)を使い回す。
+          # mode=max で、ビルド用のステージの層も保存する。backendとfrontendで混ざらないよう、保存先(scope)を分ける
+          cache-from: type=gha,scope=${{ matrix.app }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.app }}
