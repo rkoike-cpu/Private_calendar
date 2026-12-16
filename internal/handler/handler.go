@@ -19,9 +19,7 @@ import (
 // 切断した場合などに起こり得るが、この時点でステータスコードは既に送信済みのため、
 // ログに残す以上の対処はできない。
 func writeJSON(w http.ResponseWriter, v any) {
-	if err := json.NewEncoder(w).Encode(v); err != nil {
-		log.Printf("failed to write JSON response: %v", err)
-	}
+	json.NewEncoder(w).Encode(v)
 }
 
 // healthHandler は認証なしで常に200を返す。
