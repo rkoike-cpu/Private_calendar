@@ -182,7 +182,8 @@ jobs:
     needs: build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # 入れ替えを待つ15分と、完了を待つ10分に、余裕を足した長さ
+    timeout-minutes: 30
     # ソースコードは使わないので、リポジトリの読み取りも渡さない。OIDCの証明書の受け取りだけを許す。
     # 「環境(environment)」は使わない。使うとOIDCの証明書の中身(sub)が変わり、
     # 「mainへのpush」だけを受け付けるAWSのロールを引き受けられなくなるため
@@ -234,19 +235,29 @@ jobs:
       - name: 新しい版に入れ替わったか確かめる
         env:
           NEW_TASK_DEFINITION: ${{ steps.deploy.outputs.task-definition-arn }}
-        # 上のアクションも、自分が始めたデプロイが完了したか(ログの verified: rolloutState=COMPLETED)を確かめている。
-        # ここでは念のため、サービスで今動いている版が、登録した版と同じかも確かめ、どの版が動いているかをログに残す。
+        # 上のアクションは、タスクの数がそろったところで終わり、そのときデプロイの状態がまだ「途中」(IN_PROGRESS)でも成功にする
+        # (実際にbackendで、ログが verified: rolloutState=IN_PROGRESS のまま成功になった)。
+        # ここでは、サービスで動いている版が登録した版であり、その状態が「完了」(COMPLETED)になるまで待つ。どの版が動いているかもログに残す。
         # Step 10のサービスは、新しいタスクが起動に失敗し続けると、自動で元の版に戻す(サーキットブレーカー)ため、
-        # 元の版に戻っていたら、ここでも失敗にする
+        # 元の版に戻ったり、状態が「失敗」(FAILED)になったりしたら、ここでも失敗にする
         run: |
-          read -r current state < <(aws ecs describe-services --cluster "$CLUSTER" --services "$APP" \
-            --query 'services[0].deployments[?status==`PRIMARY`] | [0].[taskDefinition, rolloutState]' --output text)
           echo "登録した版: ${NEW_TASK_DEFINITION##*/}"
-          echo "動いている版: ${current##*/} (状態: $state)"
-          if [ "$current" != "$NEW_TASK_DEFINITION" ] || [ "$state" = "FAILED" ]; then
-            echo "::error::新しい版に入れ替わっていません。新しいタスクが起動できず、元の版に戻った可能性があります。ECSのサービスのイベントとログを確認してください"
-            exit 1
-          fi
+          # 15秒おきに、最大10分(40回)待つ
+          for _ in $(seq 1 40); do
+            read -r current state < <(aws ecs describe-services --cluster "$CLUSTER" --services "$APP" \
+              --query 'services[0].deployments[?status==`PRIMARY`] | [0].[taskDefinition, rolloutState]' --output text)
+            echo "動いている版: ${current##*/} (状態: $state)"
+            if [ "$current" != "$NEW_TASK_DEFINITION" ] || [ "$state" = "FAILED" ]; then
+              echo "::error::新しい版に入れ替わっていません。新しいタスクが起動できず、元の版に戻った可能性があります。ECSのサービスのイベントとログを確認してください"
+              exit 1
+            fi
+            if [ "$state" = "COMPLETED" ]; then
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::10分待っても、デプロイの状態が完了(COMPLETED)になりませんでした。ECSのサービスのイベントを確認してください"
+          exit 1
 
   # 公開URLでの確認。デプロイが2つとも終わってから、利用者と同じ入口(CloudFront)から接続する
   smoke-test:
