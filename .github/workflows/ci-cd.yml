@@ -234,9 +234,10 @@ jobs:
       - name: 新しい版に入れ替わったか確かめる
         env:
           NEW_TASK_DEFINITION: ${{ steps.deploy.outputs.task-definition-arn }}
-        # Step 10のサービスは、新しいタスクが起動に失敗し続けると、自動で元の版に戻す(サーキットブレーカー)。
-        # 元の版に戻った場合も、サービスは「安定した」状態になるため、上のステップは成功してしまう。
-        # そこで、今の版が登録した版と同じかを確かめ、違えば失敗にする
+        # 上のアクションも、自分が始めたデプロイが完了したか(ログの verified: rolloutState=COMPLETED)を確かめている。
+        # ここでは念のため、サービスで今動いている版が、登録した版と同じかも確かめ、どの版が動いているかをログに残す。
+        # Step 10のサービスは、新しいタスクが起動に失敗し続けると、自動で元の版に戻す(サーキットブレーカー)ため、
+        # 元の版に戻っていたら、ここでも失敗にする
         run: |
           read -r current state < <(aws ecs describe-services --cluster "$CLUSTER" --services "$APP" \
             --query 'services[0].deployments[?status==`PRIMARY`] | [0].[taskDefinition, rolloutState]' --output text)
@@ -260,17 +261,34 @@ jobs:
       # 公開URL(https://〜.cloudfront.net)。スタックを作り直すと変わるため、リポジトリの変数に入れる。
       # もともと誰でも開けるURLなので、隠さない(シークレットにはしない)
       APP_URL: ${{ vars.APP_URL }}
+    # 応答は「200ちょうど」かを自分で確かめる。curl -f が失敗にするのは400番台以上だけで、
+    # リダイレクト(300番台)は成功になってしまうため(APP_URLに /login が付いていたとき、実際にそうなった)
     steps:
-      - name: APIの確認(/api/health)
-        # CloudFront → ALB → GoのAPI の経路で届くことを確かめる(このAPIはDBに触らない。DBを使う操作の確認は手動で行う)
+      - name: APP_URLの形の確認
+        # 値の誤りで、違うURLを確かめて成功したことにならないよう、先に形を確かめる。
+        # 入れてよいのは https://〜 の入口だけで、/login などの道筋(パス)は付けない
         run: |
-          if [ -z "$APP_URL" ]; then
-            echo "::error::リポジトリの変数 APP_URL が設定されていません"
+          if [[ ! "$APP_URL" =~ ^https://[^/]+/?$ ]]; then
+            echo "::error::リポジトリの変数 APP_URL は https://〜.cloudfront.net の形にしてください(今の値: ${APP_URL:-未設定})"
             exit 1
           fi
-          curl -fsS --retry 3 --retry-delay 5 --retry-all-errors "${APP_URL%/}/api/health"
-          echo
-      - name: 画面の確認(/login)
-        # Next.jsの画面が返ることを確かめる(200以外ならcurlが失敗する)
+          echo "BASE_URL=${APP_URL%/}" >> "$GITHUB_ENV"
+      - name: APIの確認(/api/health)
+        # CloudFront → ALB → GoのAPI の経路で届き、200と {"status":"ok"} が返ることを確かめる。
+        # このAPIはDBに触らない(DBを使う操作の確認は手動で行う)
         run: |
-          curl -fsS --retry 3 --retry-delay 5 --retry-all-errors -o /dev/null -w "HTTP %{http_code}\n" "${APP_URL%/}/login"
+          code=$(curl -sS --retry 3 --retry-delay 5 --retry-all-errors -o "$RUNNER_TEMP/health.json" -w '%{http_code}' "$BASE_URL/api/health")
+          echo "HTTP $code $(cat "$RUNNER_TEMP/health.json")"
+          if [ "$code" != 200 ] || ! grep -q '"status":"ok"' "$RUNNER_TEMP/health.json"; then
+            echo "::error::/api/health が 200 と {\"status\":\"ok\"} を返しませんでした"
+            exit 1
+          fi
+      - name: 画面の確認(/login)
+        # Next.jsのログイン画面が、200で返ることを確かめる
+        run: |
+          code=$(curl -sS --retry 3 --retry-delay 5 --retry-all-errors -o /dev/null -w '%{http_code}' "$BASE_URL/login")
+          echo "HTTP $code"
+          if [ "$code" != 200 ]; then
+            echo "::error::/login が200を返しませんでした(リダイレクトやエラーは失敗にする)"
+            exit 1
+          fi
