@@ -30,7 +30,8 @@ export default function LoginPage() {
 
   return (
     <main className="mx-auto w-full max-w-[320px] px-4 py-16">
-      <h1 className="mb-6 text-2xl font-bold">Personal Calendar</h1>
+      <h1 className="mb-2 text-2xl font-bold">Personal Calendar</h1>
+      <p className="mb-6 text-sm text-gray-500">合言葉を入力してログインしてください</p>
 
       <form onSubmit={handleSubmit} className="flex flex-col gap-3">
         <input
