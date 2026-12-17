@@ -81,7 +81,7 @@ mainは「公開中のアプリそのもの」なので、CIを通っていな�
 ![ルールセットの設定2](./images/step11_01_ruleset_2.png)
 ![ルールセットの設定3](./images/step11_01_ruleset_3.png)
 
-わざとlintを壊したPR(#1)は、lintが失敗し、testは動かず、マージできなかった。
+ルールが効くことを、わざと失敗させるPR(#1)で確かめた。`internal/handler/handler.go` の `writeJSON` から、書き込みのエラーを確かめてログに残す処理を消した。コンパイルもテストも通るが、lint(errcheck)だけが「返ってきたエラーを無視している」と指摘する変更である。結果は、`backend / lint` が失敗し、`backend / test` は動かず、マージボタンは押せなかった。buildのジョブを足す前に試したので、画像の必須のチェック(`Required`)は3つである。
 
 ![lintが失敗したPRはマージできない](./images/step11_02_pr_blocked.png)
 
